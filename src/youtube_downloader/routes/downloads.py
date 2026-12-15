@@ -27,6 +27,7 @@ from youtube_downloader.services.youtube import (
     build_preview,
     parse_target,
     preset_by_key,
+    preset_is_available,
 )
 
 router = APIRouter()
@@ -114,7 +115,7 @@ def start_job(
     # boundary — the format selector already caps height — it only keeps the
     # button honest if the page went stale.
     limit = int(max_height) if max_height.strip().isdigit() else None
-    if chosen.height and limit is not None and chosen.height > limit:
+    if not preset_is_available(chosen, limit):
         return _error(
             request, f"That video tops out at {limit}p.", status_code=409
         )

@@ -148,6 +148,7 @@ class Preset:
     height: int | None = None
     bitrate: int | None = None
     available: bool = True
+    note: str | None = None
 
     def __post_init__(self) -> None:
         if self.kind == PresetKind.VIDEO and not self.height:
@@ -165,13 +166,24 @@ PRESETS: tuple[Preset, ...] = (
     Preset("mp4-480", "MP4 480p", PresetKind.VIDEO, height=480),
     Preset("mp4-720", "MP4 720p", PresetKind.VIDEO, height=720),
     Preset("mp4-1080", "MP4 1080p", PresetKind.VIDEO, height=1080),
-    Preset("mp4-1440", "MP4 1440p", PresetKind.VIDEO, height=1440),
+    Preset(
+        "mp4-1440",
+        "MP4 1440p",
+        PresetKind.VIDEO,
+        height=1440,
+        note="usually VP9/AV1",
+    ),
     Preset("mp3-128", "MP3 128k", PresetKind.AUDIO, bitrate=128),
     Preset("mp3-192", "MP3 192k", PresetKind.AUDIO, bitrate=192),
     Preset("mp3-320", "MP3 320k", PresetKind.AUDIO, bitrate=320),
 )
 
 PRESETS_BY_KEY = {preset.key: preset for preset in PRESETS}
+MIN_VIDEO_HEIGHT = min(
+    preset.height
+    for preset in PRESETS
+    if preset.kind == PresetKind.VIDEO and preset.height is not None
+)
 
 
 def preset_by_key(key: str) -> Preset:
@@ -271,43 +283,65 @@ def batch_items(items: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]
     return tuple(cleaned[:MAX_BATCH_ITEMS])
 
 
-def available_presets(preview: Preview) -> list[Preset]:
-    """Every preset, with availability decided by the tallest stream.
+def preset_is_available(preset: Preset, max_height: int | None) -> bool:
+    """Whether a preset can be chosen for a video with the given tallest stream.
 
-    Unknown height means "let yt-dlp fall back", not "nothing is available" —
-    hiding every button because metadata was thin would be worse than a preset
-    that quietly resolves to a smaller file.
+    Unknown height leaves every preset available so yt-dlp can fall back.
+    Videos shorter than the lowest video preset (e.g. 240p) still keep that
+    lowest rung available as a ceiling rather than blocking MP4 entirely.
     """
+    if preset.kind == PresetKind.AUDIO or max_height is None:
+        return True
+    height = preset.height or 0
+    return max_height >= height or height == MIN_VIDEO_HEIGHT
 
-    def is_available(preset: Preset) -> bool:
-        if preset.kind == PresetKind.AUDIO:
-            return True
-        if preview.max_height is None:
-            return True
-        return preview.max_height >= (preset.height or 0)
 
-    return [replace(preset, available=is_available(preset)) for preset in PRESETS]
+def available_presets(preview: Preview) -> list[Preset]:
+    """Every preset, with availability and button note decided by the tallest stream."""
+
+    def resolve(preset: Preset) -> Preset:
+        available = preset_is_available(preset, preview.max_height)
+        note = preset.note
+        if (
+            preset.kind == PresetKind.VIDEO
+            and preview.max_height is not None
+            and preview.max_height < (preset.height or 0)
+        ):
+            note = f"max {preview.max_height}p"
+        return replace(preset, available=available, note=note)
+
+    return [resolve(preset) for preset in PRESETS]
 
 
 def format_selector(preset: Preset) -> str:
     """yt-dlp format string for a preset.
 
-    Height wins over codec. H.264 + AAC is preferred *at the preset's exact
-    height*, because that combination plays in Windows Media Player, QuickTime,
-    phones, and editors. Above 1080p YouTube rarely ships H.264, so the
-    exact-height term misses and the next term keeps the best stream under the
-    ceiling — VP9/AV1 at 1440p — instead of silently dropping to a shorter
-    H.264 stream. Then any audio, then a progressive stream as a last resort.
-
-    The preset is still a ceiling, not a promise of an exact height or codec.
+    The preset is a ceiling, not a promise of an exact height or codec:
+    prefer merged video + AAC audio under the ceiling, then any audio, then a
+    progressive stream as a last resort. Codec ranking lives in
+    :func:`format_sort`, where height always beats codec.
     """
     if preset.kind == PresetKind.AUDIO:
         return "bestaudio[ext=m4a]/bestaudio/best"
 
     height = preset.height
     return (
-        f"bestvideo[height={height}][vcodec^=avc1]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={height}]+bestaudio[ext=m4a]"
+        f"bestvideo[height<={height}]+bestaudio[ext=m4a]"
         f"/bestvideo[height<={height}]+bestaudio"
         f"/best[height<={height}]"
     )
+
+
+def format_sort(preset: Preset) -> list[str]:
+    """yt-dlp ``format_sort`` order for a preset.
+
+    Height wins over codec at every resolution under the ceiling. Keeping
+    ``lang`` ahead of ``height`` preserves the original audio track on
+    multi-language videos; ``height`` then beats ``vcodec:h264`` so a 1440p
+    request keeps 1440p VP9/AV1 instead of dropping to 1080p H.264, while any
+    height that offers H.264 — including non-16:9 heights like 664p or a 720p
+    item inside a 1080p Batch — picks H.264 without losing resolution.
+    """
+    if preset.kind == PresetKind.AUDIO:
+        return []
+    return ["lang", "height", "vcodec:h264"]

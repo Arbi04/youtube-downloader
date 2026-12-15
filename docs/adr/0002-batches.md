@@ -17,6 +17,6 @@ A **Batch** downloads every video in a playlist under a single Preset and delive
 ## Consequences
 
 - A Batch can hold a worker slot for many minutes; a second Batch waits even when the other worker is idle. Accepted while `MAX_CONCURRENT_JOBS=2`.
-- Temp usage grows with the playlist: 25 × ~30 MB is roughly 750 MB before the ZIP is built. The ZIP is stored, not deflated — media does not compress.
+- Temp usage grows with the playlist and chosen preset: 25 × ~30 MB is roughly 750 MB for smaller streams, several GB at 1080p, and up to tens of GB at 1440p before the ZIP is built (see [ADR-0003](0003-presets.md)). The ZIP is stored, not deflated — media does not compress.
 - Cancellation is still cooperative: it stops the item in flight and marks the rest cancelled. Cancelling a fresh Batch discards its files. Cancelling a retry keeps the files saved by the first pass, leaves the interrupted items failed so Retry can be offered again, and rebuilds the archive. Per-item cancellation was not worth the UI.
 - A complete archive is deleted after it has been served, like any single file; a partial archive keeps its files so its failed items can still be retried. Abandoning the page leaves either to the two-hour startup sweep.

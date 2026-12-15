@@ -18,6 +18,7 @@ from youtube_downloader.services.youtube import (
     build_playlist_preview,
     build_preview,
     format_selector,
+    format_sort,
     parse_target,
     parse_video_url,
     playlist_url,
@@ -87,22 +88,23 @@ def test_watch_url_is_canonical():
         ("mp4-1440", 1440),
     ],
 )
-def test_video_selector_prefers_h264_then_falls_back(preset_key, height):
-    selector = format_selector(preset_by_key(preset_key))
+def test_video_selector_caps_height_and_sorts_height_over_h264(preset_key, height):
+    preset = preset_by_key(preset_key)
 
-    assert selector == (
-        f"bestvideo[height={height}][vcodec^=avc1]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={height}]+bestaudio[ext=m4a]"
+    assert format_selector(preset) == (
+        f"bestvideo[height<={height}]+bestaudio[ext=m4a]"
         f"/bestvideo[height<={height}]+bestaudio"
         f"/best[height<={height}]"
     )
+    assert format_sort(preset) == ["lang", "height", "vcodec:h264"]
 
 
 @pytest.mark.parametrize("preset_key", ["mp3-128", "mp3-192", "mp3-320"])
 def test_audio_selector_ignores_height(preset_key):
-    selector = format_selector(preset_by_key(preset_key))
+    preset = preset_by_key(preset_key)
 
-    assert selector == "bestaudio[ext=m4a]/bestaudio/best"
+    assert format_selector(preset) == "bestaudio[ext=m4a]/bestaudio/best"
+    assert format_sort(preset) == []
 
 
 def test_preset_extensions():
@@ -181,6 +183,34 @@ def test_full_hd_video_disables_1440p():
 
 def test_1440_video_enables_every_preset():
     assert all(preset.available for preset in available_presets(_preview(1440)))
+
+
+def test_sub_360_video_keeps_the_lowest_mp4_preset_available():
+    presets = {preset.key: preset for preset in available_presets(_preview(240))}
+
+    assert presets["mp4-360"].available is True
+    assert presets["mp4-360"].note == "max 240p"
+    assert presets["mp4-480"].available is False
+    assert presets["mp4-480"].note == "max 240p"
+    assert presets["mp4-720"].available is False
+    assert presets["mp4-1080"].available is False
+    assert presets["mp4-1440"].available is False
+    assert presets["mp4-1440"].note == "max 240p"
+    assert presets["mp3-128"].available is True
+    assert presets["mp3-128"].note is None
+
+
+def test_1440_preset_carries_its_codec_note_only_when_available():
+    assert preset_by_key("mp4-1440").note == "usually VP9/AV1"
+    assert preset_by_key("mp4-1080").note is None
+
+    available_1440 = {p.key: p for p in available_presets(_preview(1440))}
+    capped_720 = {p.key: p for p in available_presets(_preview(720))}
+    unknown = {p.key: p for p in available_presets(_preview(None))}
+
+    assert available_1440["mp4-1440"].note == "usually VP9/AV1"
+    assert unknown["mp4-1440"].note == "usually VP9/AV1"
+    assert capped_720["mp4-1440"].note == "max 720p"
 
 
 def test_unknown_height_leaves_presets_available():

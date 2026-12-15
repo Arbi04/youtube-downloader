@@ -23,6 +23,7 @@ from youtube_downloader.services.youtube import (
     RawPlaylistPreview,
     RawPreview,
     format_selector,
+    format_sort,
     playlist_url,
     watch_url,
 )
@@ -386,6 +387,10 @@ class YtDlpDownloader:
             ]
         else:
             options["merge_output_format"] = "mp4"
+
+        sort_order = format_sort(preset)
+        if sort_order:
+            options["format_sort"] = sort_order
 
         try:
             with yt_dlp.YoutubeDL(options) as ydl:

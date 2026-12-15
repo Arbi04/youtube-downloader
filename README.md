@@ -68,11 +68,11 @@ job is.
 
 | Preset | What you get |
 | --- | --- |
-| `mp4-360` / `mp4-480` / `mp4-720` / `mp4-1080` | H.264 + AAC at the requested height when YouTube offers it, merged with ffmpeg. H.264 is preferred because it plays in Windows Media Player, QuickTime, phones, and editors; if only VP9/AV1 exists at that height, the file keeps its height and uses that codec instead of dropping to a shorter H.264 stream. |
+| `mp4-360` / `mp4-480` / `mp4-720` / `mp4-1080` | H.264 + AAC at the tallest height under the cap when YouTube offers it, merged with ffmpeg. H.264 is preferred because it plays in Windows Media Player, QuickTime, phones, and editors; if only VP9/AV1 exists at that height, the file keeps its height and uses that codec instead of dropping to a shorter H.264 stream. |
 | `mp4-1440` | An MP4 capped at 1440p. YouTube rarely ships H.264 above 1080p, so this is usually VP9/AV1 in an MP4: modern players handle it, older desktop players may not. |
 | `mp3-128` / `mp3-192` / `mp3-320` | MP3 at the chosen bitrate with ID3 tags and the thumbnail embedded as cover art. Source audio is usually AAC around 128 kbps or Opus around 160 kbps, so 320 is a size choice, not a quality upgrade. |
 
-Presets taller than the source video stay visible but disabled, labelled `max 720p`, so you can see the limit instead of guessing why a button is missing. A preset is a ceiling, not an exact height: a 360p request can deliver 240p when 360p is missing. Height wins over codec: a 1440p request never drops to 1080p just because that is the tallest H.264 stream.
+Presets taller than the source video stay visible but disabled, labelled `max 720p`, so you can see the limit instead of guessing why a button is missing (for sub-360p videos, `MP4 360p` stays enabled with `max 240p` so MP4 remains downloadable). A preset is a ceiling, not an exact height: a 360p request can deliver 240p when 360p is missing. Height wins over codec: a 1440p request never drops to 1080p just because that is the tallest H.264 stream.
 
 ## Playlists
 
@@ -160,7 +160,7 @@ Install Node.js (or Deno) and restart; the app detects it automatically.
 uv run pytest -q
 ```
 
-The suite is offline: downloads go through a fake behind the `Downloader` protocol, jobs run through a manual executor, and time is injected. One test runs yt-dlp's format-selection logic over a synthetic format list to pin height-over-codec behavior; it touches yt-dlp internals but still makes no network call. No network, no sleeps. CI runs the same command on Linux and Windows for every push and pull request. What the tests *cannot* prove is that a real download works — that stays a manual smoke check, because it depends on YouTube.
+The suite is offline: downloads go through a fake behind the `Downloader` protocol, jobs run through a manual executor, and time is injected. Selector tests run yt-dlp's format-sorting and format-selection logic over synthetic format lists to pin height-over-codec behavior; they touch yt-dlp internals but still make no network call. No network, no sleeps. CI runs the same command on Linux and Windows for every push and pull request. What the tests *cannot* prove is that a real download works — that stays a manual smoke check, because it depends on YouTube.
 
 ## Architecture
 

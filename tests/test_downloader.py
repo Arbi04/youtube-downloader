@@ -11,7 +11,11 @@ from youtube_downloader.services.downloader import (
     YtDlpDownloader,
     map_error,
 )
-from youtube_downloader.services.youtube import format_selector, preset_by_key
+from youtube_downloader.services.youtube import (
+    format_selector,
+    format_sort,
+    preset_by_key,
+)
 
 
 @pytest.fixture
@@ -183,7 +187,7 @@ def test_a_full_stream_still_reads_as_incomplete_until_the_job_is_done(downloade
 def _run_download(downloader, monkeypatch, tmp_path, preset, captured=None):
     """Run the downloader with a fake engine that writes one file."""
     destination = tmp_path / "out"
-    destination.mkdir()
+    destination.mkdir(parents=True)
     produced = destination / f"Video [dQw4w9WgXcQ] {preset.key}.{preset.extension}"
     produced.write_bytes(b"data")
 
@@ -255,46 +259,85 @@ def _format(format_id, height, vcodec, acodec, ext, tbr):
     }
 
 
-def _pick_format(preset_key):
-    """Run the real yt-dlp selector over a synthetic format list."""
-    formats = [
-        _format("137", 1080, "avc1.640028", "none", "mp4", 819),
-        _format("399", 1080, "av01.0.08M.08", "none", "mp4", 561),
-        _format("400", 1440, "av01.0.12M.08", "none", "mp4", 1224),
-        _format("271", 1440, "vp9", "none", "webm", 2263),
-        _format("140", None, "none", "mp4a.40.2", "m4a", 128),
-        _format("251", None, "none", "opus", "webm", 148),
-    ]
-    ydl = downloader_module.yt_dlp.YoutubeDL({"quiet": True})
-    selector = ydl.build_format_selector(
-        format_selector(preset_by_key(preset_key))
-    )
+def _pick_format(preset_key, formats=None, reverse=False):
+    """Run yt-dlp's real format sorter and selector over a synthetic format list."""
+    if formats is None:
+        formats = [
+            _format("137", 1080, "avc1.640028", "none", "mp4", 819),
+            _format("399", 1080, "av01.0.08M.08", "none", "mp4", 561),
+            _format("400", 1440, "av01.0.12M.08", "none", "mp4", 1224),
+            _format("271", 1440, "vp9", "none", "webm", 2263),
+            _format("140", None, "none", "mp4a.40.2", "m4a", 128),
+            _format("251", None, "none", "opus", "webm", 148),
+        ]
+    ordered = list(reversed(formats)) if reverse else list(formats)
+    preset = preset_by_key(preset_key)
+    options = {"quiet": True}
+    sort_order = format_sort(preset)
+    if sort_order:
+        options["format_sort"] = sort_order
+    ydl = downloader_module.yt_dlp.YoutubeDL(options)
+    info = {
+        "formats": [dict(item) for item in ordered],
+        "has_merged_format": False,
+        "incomplete_formats": False,
+    }
+    ydl.sort_formats(info)
+    selector = ydl.build_format_selector(format_selector(preset))
 
-    return list(
-        selector(
-            {
-                "formats": formats,
-                "has_merged_format": False,
-                "incomplete_formats": False,
-            }
-        )
-    )[0]
+    return list(selector(info))[0]
 
 
-def test_1080_selector_keeps_h264_at_the_requested_height():
-    picked = _pick_format("mp4-1080")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_1080_selector_keeps_h264_at_the_requested_height(reverse):
+    picked = _pick_format("mp4-1080", reverse=reverse)
 
     assert picked["format_id"] == "137+140"
     assert picked["height"] == 1080
 
 
-def test_1440_selector_keeps_1440_instead_of_dropping_to_1080_h264():
+@pytest.mark.parametrize("reverse", [False, True])
+def test_1440_selector_keeps_1440_instead_of_dropping_to_1080_h264(reverse):
     """A 1440p request must not settle for a 1080p H.264 stream."""
-    picked = _pick_format("mp4-1440")
+    picked = _pick_format("mp4-1440", reverse=reverse)
 
     assert picked["height"] == 1440
     assert not picked["vcodec"].startswith("avc1")
     assert picked["acodec"] == "mp4a.40.2"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_non_exact_height_under_ceiling_still_prefers_h264(reverse):
+    """Non-16:9 videos (e.g. 664p under mp4-720) still get H.264 without losing height."""
+    formats = [
+        _format("398", 664, "av01.0.05M.08", "none", "mp4", 400),
+        _format("247", 664, "vp9", "none", "webm", 500),
+        _format("136", 664, "avc1.4d401f", "none", "mp4", 600),
+        _format("140", None, "none", "mp4a.40.2", "m4a", 128),
+    ]
+
+    picked = _pick_format("mp4-720", formats=formats, reverse=reverse)
+
+    assert picked["format_id"] == "136+140"
+    assert picked["height"] == 664
+    assert picked["vcodec"].startswith("avc1")
+
+
+def test_video_download_passes_format_sort_and_audio_omits_it(
+    downloader, monkeypatch, tmp_path
+):
+    video_options: dict = {}
+    audio_options: dict = {}
+
+    _run_download(
+        downloader, monkeypatch, tmp_path / "video", preset_by_key("mp4-720"), video_options
+    )
+    _run_download(
+        downloader, monkeypatch, tmp_path / "audio", preset_by_key("mp3-192"), audio_options
+    )
+
+    assert video_options["format_sort"] == ["lang", "height", "vcodec:h264"]
+    assert "format_sort" not in audio_options
 
 
 def test_progress_hook_raises_when_cancelled(downloader):

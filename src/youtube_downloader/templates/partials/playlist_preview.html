@@ -30,8 +30,8 @@
     {% for preset in presets %}
       <button class="preset" type="submit" name="preset" value="{{ preset.key }}">
         <span class="preset-label">{{ preset.label }}</span>
-        {% if preset.height and preset.height > 1080 %}
-          <span class="preset-note">usually VP9/AV1</span>
+        {% if preset.note %}
+          <span class="preset-note">{{ preset.note }}</span>
         {% endif %}
       </button>
     {% endfor %}

@@ -120,6 +120,27 @@ def test_preview_notes_the_codec_on_the_1440_preset(client_factory, heights):
     assert 'value="mp4-1440" disabled' not in " ".join(response.text.split())
 
 
+def test_preview_keeps_360_enabled_with_ceiling_note_on_240p_video(client_factory):
+    downloader = FakeDownloader(
+        RawPreview(
+            video_id=VIDEO_ID,
+            title="Old clip",
+            duration_seconds=30,
+            thumbnail_url=None,
+            heights=(144, 240),
+        )
+    )
+    client, _, _ = client_factory(downloader)
+
+    response = client.post("/preview", data={"url": VIDEO_URL})
+    compact = " ".join(response.text.split())
+
+    assert 'value="mp4-360" disabled' not in compact
+    assert 'value="mp4-360" > <span class="preset-label">MP4 360p</span> <span class="preset-note">max 240p</span>' in compact
+    assert 'value="mp4-480" disabled' in compact
+    assert "usually VP9/AV1" not in response.text
+
+
 def test_preview_rejects_non_youtube_links(client_factory):
     client, _, _ = client_factory()
 
@@ -174,6 +195,19 @@ def test_preset_above_the_video_height_is_refused(client_factory, preset):
     assert response.status_code == 409
     assert job_id is None
     assert "tops out at 720p" in response.text
+
+
+def test_lowest_mp4_preset_is_accepted_as_a_ceiling_for_a_240p_video(client_factory):
+    client, _, _ = client_factory()
+
+    accepted, job_id = _start_job(client, preset="mp4-360", max_height="240")
+    refused, refused_job_id = _start_job(client, preset="mp4-480", max_height="240")
+
+    assert accepted.status_code == 200
+    assert job_id is not None
+    assert refused.status_code == 409
+    assert refused_job_id is None
+    assert "tops out at 240p" in refused.text
 
 
 def test_queue_full_is_refused(client_factory):
