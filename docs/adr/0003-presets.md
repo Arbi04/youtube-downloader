@@ -1,6 +1,6 @@
 # Presets: a short ladder, honest ceilings
 
-A **Preset** is the user-facing download target: MP4 360p, 480p, 720p, 1080p, or 1440p, or MP3 at 128, 192, or 320 kbps. It is not a yt-dlp format string; `services/youtube.py` translates it into one.
+A **Preset** is the user-facing download target: MP4 360p, 480p, 720p, 1080p, or 1440p, or MP3 at 128, 192, or 320 kbps. It is not a yt-dlp format string; `services/downloader.py` translates it into one.
 
 ## Decisions
 

@@ -30,7 +30,7 @@
       name="max_height"
       value="{{ preview.max_height if preview.max_height else '' }}"
     />
-    {% for preset in presets %}
+    {% for preset in preview.presets %}
       <button
         class="preset"
         type="submit"

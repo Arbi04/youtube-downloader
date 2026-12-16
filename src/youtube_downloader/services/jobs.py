@@ -1,6 +1,6 @@
-"""In-memory job registry, batch runner, and archive builder.
+"""In-memory Job registry, Batch runner, archive builder, and file checkout.
 
-See ``docs/adr/0001-in-process-jobs.md`` for the single-job model and
+See ``docs/adr/0001-in-process-jobs.md`` for the single-Job model and
 ``docs/adr/0002-batches.md`` for why a Batch takes one worker slot and runs its
 items one after another. State is lost on restart, which is acceptable while
 this app is single-user and localhost-only.
@@ -22,7 +22,6 @@ from typing import Callable, Sequence
 
 from youtube_downloader.config import Settings
 from youtube_downloader.services.downloader import (
-    TRANSIENT_CODES,
     DownloadError,
     Downloader,
     JobCancelled,
@@ -35,7 +34,7 @@ SWEEP_AFTER_SECONDS = 2 * 60 * 60
 # Two waits, three tries: a 403 or a dropped connection is often temporary.
 RETRY_DELAYS = (2.0, 5.0)
 
-# A playlist walks through videos back to back; a short pause keeps YouTube
+# A Playlist walks through videos back to back; a short pause keeps YouTube
 # from treating 25 requests in a row as abuse.
 ITEM_GAP_SECONDS = 2.0
 
@@ -55,72 +54,64 @@ TERMINAL_STATES = frozenset({JobState.DONE, JobState.FAILED, JobState.CANCELLED}
 
 
 class QueueFull(Exception):
-    """Too many jobs in flight; the caller should back off."""
+    """Too many Jobs or Batches in flight; the caller should back off."""
+
+    def __init__(self, message: str, *, batch: Batch | None = None) -> None:
+        super().__init__(message)
+        self.batch = batch
 
 
 class RetryUnavailable(Exception):
-    """The Batch cannot be retried, with a message the UI can show."""
+    """The Batch cannot be retried, with a snapshot and message for the UI."""
+
+    def __init__(self, message: str, *, batch: Batch) -> None:
+        super().__init__(message)
+        self.batch = batch
 
 
-@dataclass
+@dataclass(frozen=True)
 class Job:
+    """Immutable point-in-time snapshot of a single Job or Batch item."""
+
     id: str
     video_id: str
     preset: Preset
     title: str | None = None
-    batch_id: str | None = None
     state: JobState = JobState.QUEUED
     progress: float = 0.0
     speed: float | None = None
     eta: int | None = None
     error: DownloadError | None = None
-    file_path: Path | None = None
-    created_at: float = field(default_factory=time.time)
-    started_at: float | None = None
-    cancel_requested: bool = False
-    timed_out: bool = False
+    file_available: bool = False
 
     @property
     def finished(self) -> bool:
         return self.state in TERMINAL_STATES
 
-    def requeue(self) -> None:
-        """Put a failed item back in line without changing its identity."""
-        self.state = JobState.QUEUED
-        self.progress = 0.0
-        self.speed = None
-        self.eta = None
-        self.error = None
-        self.cancel_requested = False
-        self.timed_out = False
 
-
-@dataclass
+@dataclass(frozen=True)
 class Batch:
-    """A playlist download: Jobs that share one slot and run in order."""
+    """Immutable point-in-time snapshot of a Playlist Batch."""
 
     id: str
     playlist_title: str
     preset: Preset
-    items: list[Job]
+    items: tuple[Job, ...]
     state: JobState = JobState.QUEUED
-    zip_path: Path | None = None
-    created_at: float = field(default_factory=time.time)
-    cancel_requested: bool = False
+    has_archive: bool = False
     retrying: bool = False
-    generation: int = 0
 
     @property
     def finished(self) -> bool:
         return self.state in TERMINAL_STATES
 
     @property
-    def saved(self) -> list[Job]:
-        return [job for job in self.items if job.state == JobState.DONE]
+    def saved(self) -> tuple[Job, ...]:
+        return tuple(job for job in self.items if job.state == JobState.DONE)
 
     @property
-    def failed(self) -> list[Job]:
-        return [job for job in self.items if job.state == JobState.FAILED]
+    def failed(self) -> tuple[Job, ...]:
+        return tuple(job for job in self.items if job.state == JobState.FAILED)
 
     @property
     def progress(self) -> float:
@@ -136,49 +127,156 @@ class Batch:
 
     @property
     def retry_item(self) -> Job | None:
-        """The item a retry is currently downloading, if any."""
+        """The item a Retry is currently downloading, if any."""
         return next(
             (job for job in self.items if job.state == JobState.RUNNING), None
         )
 
     @property
     def retry_progress(self) -> float:
-        """During a retry the bar belongs to the item being retried."""
+        """During a Retry the bar belongs to the item being retried."""
         item = self.retry_item
         return round(item.progress, 1) if item else 0.0
 
 
-def safe_name(value: str, fallback: str) -> str:
+@dataclass(frozen=True)
+class FileCheckout:
+    """Checked-out artifact handle with idempotent release cleanup."""
+
+    path: Path
+    filename: str
+    media_type: str
+    release: Callable[[], None]
+
+
+@dataclass
+class _JobRecord:
+    id: str
+    video_id: str
+    preset: Preset
+    title: str | None = None
+    state: JobState = JobState.QUEUED
+    progress: float = 0.0
+    speed: float | None = None
+    eta: int | None = None
+    error: DownloadError | None = None
+    file_path: Path | None = None
+    started_at: float | None = None
+    cancel_requested: bool = False
+    timed_out: bool = False
+    file_claimed: bool = False
+
+    @property
+    def finished(self) -> bool:
+        return self.state in TERMINAL_STATES
+
+    def reset_for_retry(self) -> None:
+        """Clear attempt metrics while keeping the Job running during backoff."""
+        self.state = JobState.RUNNING
+        self.progress = 0.0
+        self.speed = None
+        self.eta = None
+        self.error = None
+
+    def requeue(self) -> None:
+        """Put a failed Batch item back in line for a manual Retry."""
+        self.reset_for_retry()
+        self.state = JobState.QUEUED
+        self.cancel_requested = False
+        self.timed_out = False
+
+    def snapshot(self) -> Job:
+        return Job(
+            id=self.id,
+            video_id=self.video_id,
+            preset=self.preset,
+            title=self.title,
+            state=self.state,
+            progress=self.progress,
+            speed=self.speed,
+            eta=self.eta,
+            error=self.error,
+            file_available=(
+                self.state == JobState.DONE
+                and self.file_path is not None
+                and not self.file_claimed
+            ),
+        )
+
+
+@dataclass
+class _BatchRecord:
+    id: str
+    playlist_title: str
+    preset: Preset
+    items: list[_JobRecord]
+    state: JobState = JobState.QUEUED
+    zip_path: Path | None = None
+    cancel_requested: bool = False
+    retrying: bool = False
+    generation: int = 0
+    archive_claimed: bool = False
+    active_readers: dict[Path, int] = field(default_factory=dict)
+
+    @property
+    def finished(self) -> bool:
+        return self.state in TERMINAL_STATES
+
+    @property
+    def saved(self) -> list[_JobRecord]:
+        return [job for job in self.items if job.state == JobState.DONE]
+
+    @property
+    def failed(self) -> list[_JobRecord]:
+        return [job for job in self.items if job.state == JobState.FAILED]
+
+    def snapshot(self) -> Batch:
+        return Batch(
+            id=self.id,
+            playlist_title=self.playlist_title,
+            preset=self.preset,
+            items=tuple(job.snapshot() for job in self.items),
+            state=self.state,
+            has_archive=(self.zip_path is not None and not self.archive_claimed),
+            retrying=self.retrying,
+        )
+
+
+def _safe_name(value: str, fallback: str) -> str:
     """A single path component that every OS accepts, capped for sanity."""
     cleaned = _UNSAFE_NAME.sub("-", value or "").strip(" .")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:80].strip(" .") or fallback
 
 
-def build_archive(batch: Batch, directory: Path) -> Path | None:
-    """Pack the saved items into one archive, preserving playlist order."""
-    saved = batch.saved
-    if not saved:
+def _build_archive(batch: _BatchRecord, archive_dir: Path) -> Path | None:
+    """Pack saved Batch items into a generation-scoped ZIP using Job fields."""
+    if not batch.saved:
         return None
 
-    folder = safe_name(batch.playlist_title, "Playlist")
-    archive = directory / f"{folder}.zip"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    folder = _safe_name(batch.playlist_title, "Playlist")
+    archive = archive_dir / f"{folder}.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
         for index, job in enumerate(batch.items, start=1):
             if job.state != JobState.DONE or job.file_path is None:
                 continue
-            name = job.file_path.name.replace(f" {job.preset.key}", "")
-            bundle.write(job.file_path, arcname=f"{folder}/{index:02d} - {name}")
+            title = _safe_name(job.title or job.video_id, job.video_id)
+            ext = job.file_path.suffix or f".{job.preset.extension}"
+            entry = f"{index:02d} - {title} [{job.video_id}]{ext}"
+            bundle.write(job.file_path, arcname=f"{folder}/{entry}")
     return archive
 
 
 class JobRegistry:
+    """Owns Job/Batch scheduling, snapshots, retries, and temp artifact lifecycle."""
+
     def __init__(
         self,
         downloader: Downloader,
         settings: Settings,
         executor: Executor | None = None,
-        clock=time.monotonic,
+        clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._downloader = downloader
@@ -188,11 +286,10 @@ class JobRegistry:
         )
         self._clock = clock
         self._sleep = sleep or time.sleep
-        self._jobs: dict[str, Job] = {}
-        self._batches: dict[str, Batch] = {}
+        self._jobs: dict[str, _JobRecord] = {}
+        self._batches: dict[str, _BatchRecord] = {}
+        self._slots: set[tuple[str, int]] = set()
         self._lock = threading.RLock()
-        self._running = 0
-        self._queued = 0
 
     @property
     def capacity(self) -> int:
@@ -202,12 +299,15 @@ class JobRegistry:
     def submit(self, video_id: str, preset: Preset) -> Job:
         with self._lock:
             self._enforce_capacity()
-            job = Job(id=uuid.uuid4().hex[:12], video_id=video_id, preset=preset)
-            self._jobs[job.id] = job
-            self._queued += 1
+            record = _JobRecord(
+                id=uuid.uuid4().hex[:12], video_id=video_id, preset=preset
+            )
+            self._jobs[record.id] = record
+            self._slots.add((record.id, 0))
+            snapshot = record.snapshot()
 
-        self._executor.submit(self._run, job)
-        return job
+        self._executor.submit(self._run_job, record, 0)
+        return snapshot
 
     def submit_batch(
         self,
@@ -215,50 +315,46 @@ class JobRegistry:
         items: Sequence[tuple[str, str]],
         preset: Preset,
     ) -> Batch:
-        """Queue a playlist. One Batch costs one slot, not one per item."""
+        """Queue a Playlist Batch. One Batch costs one slot, not one per item."""
         with self._lock:
             self._enforce_capacity()
-            batch = Batch(
+            record = _BatchRecord(
                 id=uuid.uuid4().hex[:12],
                 playlist_title=playlist_title,
                 preset=preset,
                 items=[
-                    Job(
+                    _JobRecord(
                         id=uuid.uuid4().hex[:12],
                         video_id=video_id,
                         preset=preset,
                         title=title,
-                        batch_id="",
                     )
                     for video_id, title in items
                 ],
             )
-            for job in batch.items:
-                job.batch_id = batch.id
-            self._batches[batch.id] = batch
-            self._queued += 1
+            self._batches[record.id] = record
+            self._slots.add((record.id, 0))
+            snapshot = record.snapshot()
 
-        self._executor.submit(self._run_batch, batch)
-        return batch
+        self._executor.submit(self._run_batch, record, None, 0)
+        return snapshot
 
     def retry_batch(self, batch_id: str) -> Batch | None:
-        """Re-run the failed items of a finished Batch, in place.
-
-        The Batch keeps its id, its items, and its archive; only the failed
-        items go back to ``queued``. A separate Batch would restart the counter
-        and force the user to download two archives for one playlist.
-        """
+        """Re-run the failed items of a finished Batch, in place."""
+        stale_archive_dir: Path | None = None
         with self._lock:
             batch = self._batches.get(batch_id)
             if batch is None:
                 return None
             if not batch.finished:
                 raise RetryUnavailable(
-                    "Wait for this playlist to finish before retrying."
+                    "Wait for this playlist to finish before retrying.",
+                    batch=batch.snapshot(),
                 )
             if batch.state == JobState.CANCELLED:
                 raise RetryUnavailable(
-                    "This playlist was cancelled. Start it again to download it."
+                    "This playlist was cancelled. Start it again to download it.",
+                    batch=batch.snapshot(),
                 )
 
             targets = [
@@ -267,7 +363,10 @@ class JobRegistry:
                 if job.state == JobState.FAILED
             ]
             if not targets:
-                raise RetryUnavailable("Every video in this playlist was saved.")
+                raise RetryUnavailable(
+                    "Every video in this playlist was saved.",
+                    batch=batch.snapshot(),
+                )
 
             missing = [
                 job
@@ -277,105 +376,166 @@ class JobRegistry:
             if missing:
                 raise RetryUnavailable(
                     "The saved files are gone after the archive was downloaded. "
-                    "Start this playlist again."
+                    "Start this playlist again.",
+                    batch=batch.snapshot(),
                 )
 
-            self._enforce_capacity()
+            if len(self._slots) >= self.capacity:
+                raise QueueFull(
+                    "Too many downloads in flight. Try again in a moment.",
+                    batch=batch.snapshot(),
+                )
+
             for _, job in targets:
                 job.requeue()
+
+            old_zip = batch.zip_path
+            if old_zip is not None and not batch.active_readers.get(old_zip, 0):
+                stale_archive_dir = old_zip.parent
+
             batch.state = JobState.QUEUED
             batch.zip_path = None
+            batch.archive_claimed = False
             batch.cancel_requested = False
             batch.retrying = True
             batch.generation += 1
-            self._queued += 1
+            generation = batch.generation
+            self._slots.add((batch.id, generation))
+            snapshot = batch.snapshot()
 
-        self._executor.submit(self._run_batch, batch, targets, batch.generation)
-        return batch
+        if stale_archive_dir is not None:
+            shutil.rmtree(stale_archive_dir, ignore_errors=True)
 
-    def _enforce_capacity(self) -> None:
-        if self._running + self._queued >= self.capacity:
-            raise QueueFull("Too many downloads in flight. Try again in a moment.")
-
-    @staticmethod
-    def _restore_failed(targets: Sequence[tuple[int, Job]]) -> None:
-        """Leave cancelled retry items retryable instead of losing them."""
-        for _, job in targets:
-            if job.state not in (JobState.DONE, JobState.FAILED):
-                job.state = JobState.FAILED
-                job.error = DownloadError("cancelled", "The retry was cancelled.")
-
-    def _settle_cancelled(
-        self,
-        batch: Batch,
-        targets: Sequence[tuple[int, Job]],
-        directory: Path,
-        keep_saved: bool,
-    ) -> None:
-        """Finish a cancelled run without losing a retry's saved files."""
-        if keep_saved and batch.saved:
-            self._restore_failed(targets)
-            batch.zip_path = build_archive(batch, directory)
-            batch.state = JobState.DONE
-        else:
-            for _, job in targets:
-                if job.state != JobState.DONE:
-                    job.state = JobState.CANCELLED
-            batch.state = JobState.CANCELLED
-            self.discard_batch(batch)
-        batch.retrying = False
+        self._executor.submit(self._run_batch, batch, targets, generation)
+        return snapshot
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            record = self._jobs.get(job_id)
+            return record.snapshot() if record is not None else None
 
     def get_batch(self, batch_id: str) -> Batch | None:
         with self._lock:
-            return self._batches.get(batch_id)
+            record = self._batches.get(batch_id)
+            return record.snapshot() if record is not None else None
 
     def cancel(self, job_id: str) -> Job | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None or job.finished:
-                return job
+            if job is None:
+                return None
+            if job.finished:
+                return job.snapshot()
 
             job.cancel_requested = True
             if job.state == JobState.QUEUED:
                 job.state = JobState.CANCELLED
-                self._queued = max(0, self._queued - 1)
-            return job
+                self._slots.discard((job.id, 0))
+            return job.snapshot()
 
     def cancel_batch(self, batch_id: str) -> Batch | None:
+        to_remove: Path | None = None
         with self._lock:
             batch = self._batches.get(batch_id)
-            if batch is None or batch.finished:
-                return batch
+            if batch is None:
+                return None
+            if batch.finished:
+                return batch.snapshot()
 
             batch.cancel_requested = True
             if batch.state == JobState.QUEUED:
-                self._settle_cancelled(
+                self._slots.discard((batch.id, batch.generation))
+                to_remove = self._settle_cancelled(
                     batch,
                     list(enumerate(batch.items, start=1)),
-                    self.batch_dir(batch),
-                    keep_saved=True,
+                    keep_saved=batch.retrying,
                 )
-                # The deferred runner is now stale; it must not touch the slot
-                # or rebuild the archive a second time.
+                # Supersede the deferred executor callback so it becomes a no-op.
                 batch.generation += 1
-                self._queued = max(0, self._queued - 1)
-            return batch
+            snapshot = batch.snapshot()
 
-    def job_dir(self, job: Job) -> Path:
-        return self._settings.temp_root / job.id
+        if to_remove is not None:
+            shutil.rmtree(to_remove, ignore_errors=True)
+        return snapshot
 
-    def batch_dir(self, batch: Batch) -> Path:
-        return self._settings.temp_root / batch.id
+    def checkout_file(self, job_id: str) -> FileCheckout | None:
+        """Atomically claim a completed single Job's file for one-shot delivery."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if (
+                job is None
+                or job.state != JobState.DONE
+                or job.file_claimed
+                or job.file_path is None
+            ):
+                return None
+            file_path = job.file_path
+            if not file_path.exists():
+                return None
+            job.file_claimed = True
+            media_type = (
+                "audio/mpeg" if job.preset.extension == "mp3" else "video/mp4"
+            )
 
-    def discard_files(self, job: Job) -> None:
-        shutil.rmtree(self.job_dir(job), ignore_errors=True)
+        released = False
 
-    def discard_batch(self, batch: Batch) -> None:
-        shutil.rmtree(self.batch_dir(batch), ignore_errors=True)
+        def release() -> None:
+            nonlocal released
+            with self._lock:
+                if released:
+                    return
+                released = True
+            shutil.rmtree(self._job_dir(job_id), ignore_errors=True)
+
+        return FileCheckout(
+            path=file_path,
+            filename=file_path.name,
+            media_type=media_type,
+            release=release,
+        )
+
+    def checkout_archive(self, batch_id: str) -> FileCheckout | None:
+        """Claim a Batch ZIP archive; complete archives are one-shot, partials stay."""
+        with self._lock:
+            batch = self._batches.get(batch_id)
+            if batch is None or batch.zip_path is None or batch.archive_claimed:
+                return None
+            zip_path = batch.zip_path
+            if not zip_path.exists():
+                return None
+            if batch.finished and not batch.failed:
+                batch.archive_claimed = True
+            batch.active_readers[zip_path] = (
+                batch.active_readers.get(zip_path, 0) + 1
+            )
+
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            to_remove: Path | None = None
+            with self._lock:
+                if released:
+                    return
+                released = True
+                remaining = batch.active_readers.get(zip_path, 0) - 1
+                if remaining > 0:
+                    batch.active_readers[zip_path] = remaining
+                else:
+                    batch.active_readers.pop(zip_path, None)
+                    if batch.archive_claimed and not batch.active_readers:
+                        to_remove = self._batch_dir(batch.id)
+                    elif zip_path != batch.zip_path:
+                        to_remove = zip_path.parent
+            if to_remove is not None:
+                shutil.rmtree(to_remove, ignore_errors=True)
+
+        return FileCheckout(
+            path=zip_path,
+            filename=zip_path.name,
+            media_type="application/zip",
+            release=release,
+        )
 
     def sweep(
         self, older_than_seconds: int = SWEEP_AFTER_SECONDS, now: float | None = None
@@ -400,98 +560,151 @@ class JobRegistry:
                 removed += 1
         return removed
 
-    def _run(self, job: Job) -> None:
+    def _enforce_capacity(self) -> None:
+        if len(self._slots) >= self.capacity:
+            raise QueueFull("Too many downloads in flight. Try again in a moment.")
+
+    def _job_dir(self, job_id: str) -> Path:
+        return self._settings.temp_root / job_id
+
+    def _batch_dir(self, batch_id: str) -> Path:
+        return self._settings.temp_root / batch_id
+
+    def _archive_dir(self, batch: _BatchRecord) -> Path:
+        return self._batch_dir(batch.id) / f"archive-{batch.generation}"
+
+    @staticmethod
+    def _restore_failed(targets: Sequence[tuple[int, _JobRecord]]) -> None:
+        """Leave cancelled Retry items retryable instead of losing them."""
+        for _, job in targets:
+            if job.state not in (JobState.DONE, JobState.FAILED):
+                job.state = JobState.FAILED
+                job.error = DownloadError("cancelled", "The retry was cancelled.")
+
+    def _settle_cancelled(
+        self,
+        batch: _BatchRecord,
+        targets: Sequence[tuple[int, _JobRecord]],
+        keep_saved: bool,
+    ) -> Path | None:
+        """Finish a cancelled run; return any temp directory safe to delete."""
+        to_remove: Path | None = None
+        if keep_saved and batch.saved:
+            self._restore_failed(targets)
+            batch.zip_path = _build_archive(batch, self._archive_dir(batch))
+            batch.state = JobState.DONE
+        else:
+            for _, job in targets:
+                if job.state != JobState.DONE:
+                    job.state = JobState.CANCELLED
+            batch.state = JobState.CANCELLED
+            if not batch.active_readers:
+                to_remove = self._batch_dir(batch.id)
+        batch.retrying = False
+        return to_remove
+
+    def _run_job(self, job: _JobRecord, generation: int) -> None:
         with self._lock:
-            self._queued = max(0, self._queued - 1)
-            if job.cancel_requested or job.state == JobState.CANCELLED:
-                job.state = JobState.CANCELLED
+            if (
+                (job.id, generation) not in self._slots
+                or job.cancel_requested
+                or job.state == JobState.CANCELLED
+            ):
+                self._slots.discard((job.id, generation))
+                if not job.finished:
+                    job.state = JobState.CANCELLED
                 return
-            self._running += 1
+            job.state = JobState.RUNNING
 
         try:
-            self._perform(job, self.job_dir(job), is_cancelled=lambda: False)
+            self._perform_with_retries(job, self._job_dir(job.id), lambda: False)
         finally:
             with self._lock:
-                self._running = max(0, self._running - 1)
+                self._slots.discard((job.id, generation))
 
     def _run_batch(
         self,
-        batch: Batch,
-        targets: Sequence[tuple[int, Job]] | None = None,
-        generation: int | None = None,
+        batch: _BatchRecord,
+        targets: Sequence[tuple[int, _JobRecord]] | None,
+        generation: int,
     ) -> None:
         resumed = targets is not None
         if targets is None:
             targets = list(enumerate(batch.items, start=1))
-        if generation is None:
-            generation = batch.generation
 
+        cancelled_early_dir: Path | None = None
         with self._lock:
-            if generation != batch.generation:
-                # A cancelled retry was superseded by a newer one; the newer
-                # run owns the slot and the files.
+            if generation != batch.generation or (batch.id, generation) not in self._slots:
                 return
-            self._queued = max(0, self._queued - 1)
             if batch.cancel_requested:
-                self._settle_cancelled(batch, targets, self.batch_dir(batch), resumed)
-                return
-            batch.state = JobState.RUNNING
-            self._running += 1
+                self._slots.discard((batch.id, generation))
+                cancelled_early_dir = self._settle_cancelled(batch, targets, resumed)
+                batch_dir = None
+            else:
+                batch.state = JobState.RUNNING
+                batch_dir = self._batch_dir(batch.id)
 
-        directory = self.batch_dir(batch)
+        if batch_dir is None:
+            if cancelled_early_dir is not None:
+                shutil.rmtree(cancelled_early_dir, ignore_errors=True)
+            return
 
-        def cancelled() -> bool:
+        def batch_cancelled() -> bool:
             with self._lock:
                 return batch.cancel_requested
 
         try:
             for position, (index, job) in enumerate(targets):
-                if cancelled():
+                if position and not batch_cancelled():
+                    self._sleep(ITEM_GAP_SECONDS)
+                if batch_cancelled():
                     with self._lock:
                         if job.state != JobState.DONE:
                             job.state = JobState.CANCELLED
                     continue
-                if position:
-                    self._sleep(ITEM_GAP_SECONDS)
-                    if cancelled():
-                        with self._lock:
-                            if job.state != JobState.DONE:
-                                job.state = JobState.CANCELLED
-                        continue
-                self._perform_with_retries(job, directory / f"{index:02d}", cancelled)
+                self._perform_with_retries(job, batch_dir / f"{index:02d}", batch_cancelled)
         finally:
             with self._lock:
-                self._running = max(0, self._running - 1)
+                self._slots.discard((batch.id, generation))
 
+        to_remove: Path | None = None
         with self._lock:
             if batch.cancel_requested:
-                # Cancelling a retry must not throw away the files that were
-                # already saved, and its failed items stay retryable.
-                self._settle_cancelled(batch, targets, directory, resumed)
+                to_remove = self._settle_cancelled(batch, targets, resumed)
             elif batch.saved:
-                batch.zip_path = build_archive(batch, directory)
+                batch.zip_path = _build_archive(batch, self._archive_dir(batch))
                 batch.state = JobState.DONE
             else:
                 batch.state = JobState.FAILED
-                self.discard_batch(batch)
+                if not batch.active_readers:
+                    to_remove = batch_dir
             batch.retrying = False
+
+        if to_remove is not None:
+            shutil.rmtree(to_remove, ignore_errors=True)
 
     def _perform_with_retries(
         self,
-        job: Job,
+        job: _JobRecord,
         destination: Path,
         is_cancelled: Callable[[], bool],
     ) -> None:
-        """Run one item, retrying a temporary refusal with backoff.
-
-        A 403 on media data and a dropped connection are often gone seconds
-        later. Permanent failures (private, age-restricted) are not retried.
-        """
+        """Run one single Job or Batch item with backoff on transient errors."""
         attempts = len(RETRY_DELAYS) + 1
+
+        def cancelled() -> bool:
+            if is_cancelled():
+                return True
+            with self._lock:
+                return job.cancel_requested
+
         for attempt in range(1, attempts + 1):
             if attempt > 1:
-                self._sleep(RETRY_DELAYS[attempt - 2])
-                if is_cancelled():
+                if not cancelled():
+                    with self._lock:
+                        job.reset_for_retry()
+                    self._sleep(RETRY_DELAYS[attempt - 2])
+                if cancelled():
                     with self._lock:
                         job.state = JobState.CANCELLED
                         job.error = None
@@ -501,26 +714,24 @@ class JobRegistry:
             if (
                 job.state != JobState.FAILED
                 or job.error is None
-                or job.error.code not in TRANSIENT_CODES
+                or not job.error.transient
                 or attempt == attempts
             ):
                 return
 
-            with self._lock:
-                job.requeue()
-
     def _perform(
         self,
-        job: Job,
+        job: _JobRecord,
         destination: Path,
         is_cancelled: Callable[[], bool],
     ) -> None:
-        """Download one item and record its outcome.
-
-        Single Jobs and Batch items share this path on purpose: their progress,
-        cancellation, and error reporting must not drift apart.
-        """
+        """Download one item and record its outcome."""
+        cancelled_before = is_cancelled()
         with self._lock:
+            if cancelled_before or job.cancel_requested:
+                job.state = JobState.CANCELLED
+                job.error = None
+                return
             job.state = JobState.RUNNING
             job.started_at = self._clock()
 
@@ -553,7 +764,8 @@ class JobRegistry:
                 if job.timed_out:
                     job.state = JobState.FAILED
                     job.error = DownloadError(
-                        "timeout", "The download took too long and was stopped."
+                        "timeout",
+                        "The download took too long and was stopped.",
                     )
                 else:
                     job.state = JobState.CANCELLED

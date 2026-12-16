@@ -10,8 +10,13 @@ from fastapi.testclient import TestClient
 from fakes import PLAYLIST_ID, FakeDownloader, ManualExecutor
 from youtube_downloader.app import create_app
 from youtube_downloader.config import Settings
-from youtube_downloader.services.downloader import DownloadError
-from youtube_downloader.services.youtube import RawPreview
+from youtube_downloader.services.downloader import (
+    DownloadError,
+    Progress,
+    RawPlaylistItem,
+    RawPlaylistPreview,
+    RawPreview,
+)
 
 VIDEO_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 VIDEO_ID = "dQw4w9WgXcQ"
@@ -333,9 +338,9 @@ def test_archive_is_a_zip_with_the_items_in_order(client_factory):
     assert response.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
         assert bundle.namelist() == [
-            "Test playlist/01 - file.mp3",
-            "Test playlist/02 - file.mp3",
-            "Test playlist/03 - file.mp3",
+            "Test playlist/01 - First song [aaaaaaaaaaa].mp3",
+            "Test playlist/02 - Second song [bbbbbbbbbbb].mp3",
+            "Test playlist/03 - Third song [ccccccccccc].mp3",
         ]
 
 
@@ -491,8 +496,8 @@ def test_saving_a_partial_archive_does_not_block_retry(client_factory):
     assert partial.status_code == 200
     with zipfile.ZipFile(io.BytesIO(partial.content)) as bundle:
         assert bundle.namelist() == [
-            "Test playlist/01 - file.mp3",
-            "Test playlist/03 - file.mp3",
+            "Test playlist/01 - First song [aaaaaaaaaaa].mp3",
+            "Test playlist/03 - Third song [ccccccccccc].mp3",
         ]
 
     # Serving a partial archive keeps its files, so the failed item is still
@@ -508,21 +513,20 @@ def test_saving_a_partial_archive_does_not_block_retry(client_factory):
     assert complete.status_code == 200
     with zipfile.ZipFile(io.BytesIO(complete.content)) as bundle:
         assert bundle.namelist() == [
-            "Test playlist/01 - file.mp3",
-            "Test playlist/02 - file.mp3",
-            "Test playlist/03 - file.mp3",
+            "Test playlist/01 - First song [aaaaaaaaaaa].mp3",
+            "Test playlist/02 - Second song [bbbbbbbbbbb].mp3",
+            "Test playlist/03 - Third song [ccccccccccc].mp3",
         ]
 
 
-def test_a_refused_retry_keeps_the_card_intact(client_factory):
+def test_a_refused_retry_keeps_the_card_intact(client_factory, tmp_path):
     downloader = FailOnceDownloader("bbbbbbbbbbb")
     client, _, executor = client_factory(downloader)
     _, batch_id = _start_batch(client)
     executor.run_next()
 
-    batch = client.app.state.registry.get_batch(batch_id)
-    for job in batch.saved:
-        job.file_path.unlink()
+    for path in (tmp_path / "jobs" / batch_id).rglob("*.mp3"):
+        path.unlink()
 
     response = client.post(f"/batches/{batch_id}/retry")
 
@@ -559,3 +563,86 @@ def test_retrying_an_unknown_batch_returns_404(client_factory):
     client, _, _ = client_factory()
 
     assert client.post("/batches/deadbeef/retry").status_code == 404
+
+
+def test_malformed_video_id_and_unknown_presets_return_400(client_factory):
+    client, _, _ = client_factory()
+
+    bad_id = client.post(
+        "/jobs",
+        data={"video_id": "../evil", "preset": "mp4-720", "max_height": "720"},
+    )
+    bad_job_preset = client.post(
+        "/jobs",
+        data={"video_id": VIDEO_ID, "preset": "mp4-2160", "max_height": "2160"},
+    )
+    bad_batch_preset = client.post(
+        "/batches",
+        data={
+            "playlist_title": "Test playlist",
+            "preset": "mp4-2160",
+            "items": json.dumps(BATCH_ITEMS),
+        },
+    )
+
+    assert bad_id.status_code == 400
+    assert "not valid" in bad_id.text
+    assert bad_job_preset.status_code == 400
+    assert bad_batch_preset.status_code == 400
+
+
+def test_empty_and_truncated_playlist_previews(client_factory):
+    empty_dl = FakeDownloader(
+        raw_playlist=RawPlaylistPreview(PLAYLIST_ID, "Empty", ())
+    )
+    empty_client, _, _ = client_factory(empty_dl)
+    empty_resp = empty_client.post("/preview", data={"url": PLAYLIST_URL})
+    assert empty_resp.status_code == 200
+    assert "no videos we can download" in empty_resp.text
+
+    long_items = tuple(
+        RawPlaylistItem(f"{idx:011d}", f"Track {idx}", 60) for idx in range(30)
+    )
+    long_dl = FakeDownloader(
+        raw_playlist=RawPlaylistPreview(PLAYLIST_ID, "Long list", long_items)
+    )
+    long_client, _, _ = client_factory(long_dl)
+    long_resp = long_client.post("/preview", data={"url": PLAYLIST_URL})
+    assert long_resp.status_code == 200
+    assert "first 25 of 30" in " ".join(long_resp.text.split())
+
+
+def test_unknown_cancel_endpoints_return_404(client_factory):
+    client, _, _ = client_factory()
+
+    assert client.post("/jobs/deadbeef/cancel").status_code == 404
+    assert client.post("/batches/deadbeef/cancel").status_code == 404
+
+
+def test_running_and_failed_views_render_metrics_and_errors(client_factory):
+    class MidFailDownloader(FakeDownloader):
+        def download(self, video_id, preset, destination, on_progress, should_cancel):
+            on_progress(Progress(percent=50.0, speed=1_572_864.0, eta=75))
+            snap = client.get(f"/jobs/{job_id}").text
+            assert "50%" in snap
+            assert "1.5 MB/s" in snap
+            assert "ETA 1m 15s" in snap
+            raise DownloadError("private", "This video is private.")
+
+    client, _, executor = client_factory(MidFailDownloader())
+    _, job_id = _start_job(client)
+    executor.run_next()
+
+    failed = client.get(f"/jobs/{job_id}")
+    assert "This video is private." in failed.text
+
+    class AllFailDownloader(FakeDownloader):
+        def download(self, video_id, preset, destination, on_progress, should_cancel):
+            raise DownloadError("private", "This video is private.")
+
+    batch_client, _, batch_exec = client_factory(AllFailDownloader())
+    _, batch_id = _start_batch(batch_client)
+    batch_exec.run_next()
+
+    batch_failed = batch_client.get(f"/batches/{batch_id}")
+    assert "Every video in this playlist failed." in batch_failed.text

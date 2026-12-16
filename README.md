@@ -166,9 +166,9 @@ The suite is offline: downloads go through a fake behind the `Downloader` protoc
 
 ```
 routes/            HTMX endpoints: preview, job and batch lifecycle, file delivery
-services/jobs.py   in-memory registry, batch runner, archive builder, queue, cancel, sweep
-services/downloader.py   the only module that imports yt_dlp
-services/youtube.py      URL allowlist, Preview, Preset, Batch items, format selectors
+services/jobs.py   in-memory registry, batch runner, archive builder, checkout, cancel, sweep
+services/downloader.py   the only module that imports yt_dlp; format selectors and error mapping
+services/youtube.py      URL allowlist, Preview, Preset, Job and Batch intake validation
 templates/         Jinja2 + HTMX fragments, no build step
 static/            hand-written CSS, vendored htmx
 ```

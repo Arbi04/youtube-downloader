@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from youtube_downloader.services.downloader import Progress
-from youtube_downloader.services.youtube import (
+from youtube_downloader.services.downloader import (
+    Progress,
     RawPlaylistItem,
     RawPlaylistPreview,
     RawPreview,

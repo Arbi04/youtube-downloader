@@ -66,7 +66,7 @@
   {% set saved = batch.saved | length %}
   {% set failed = batch.failed | length %}
   <div class="job-actions">
-    {% if batch.zip_path %}
+    {% if batch.has_archive %}
       <a class="btn btn-primary" href="/batches/{{ batch.id }}/zip">
         Save archive ({{ saved }} {{ "file" if saved == 1 else "files" }})
       </a>

@@ -13,8 +13,7 @@ from fastapi.testclient import TestClient
 from fakes import PLAYLIST_ID, FakeDownloader, ManualExecutor
 from youtube_downloader.app import create_app
 from youtube_downloader.config import Settings
-from youtube_downloader.services.downloader import DownloadError
-from youtube_downloader.services.youtube import RawPreview
+from youtube_downloader.services.downloader import DownloadError, RawPreview
 
 VIDEO_ID = "dQw4w9WgXcQ"
 VIDEO_URL = f"https://www.youtube.com/watch?v={VIDEO_ID}"
@@ -149,8 +148,8 @@ def test_playlist_preview_then_one_archive(tmp_path):
     assert archive.status_code == 200
     with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
         assert bundle.namelist() == [
-            "Test playlist/01 - file.mp3",
-            "Test playlist/02 - file.mp3",
+            "Test playlist/01 - First song [aaaaaaaaaaa].mp3",
+            "Test playlist/02 - Second song [bbbbbbbbbbb].mp3",
         ]
 
     assert client.get(f"/batches/{batch_id}/zip").status_code == 404
@@ -213,9 +212,9 @@ def test_playlist_retry_ends_with_one_archive(tmp_path):
     archive = client.get(f"/batches/{batch_id}/zip")
     with zipfile.ZipFile(io.BytesIO(archive.content)) as bundle:
         assert bundle.namelist() == [
-            "Test playlist/01 - file.mp3",
-            "Test playlist/02 - file.mp3",
-            "Test playlist/03 - file.mp3",
+            "Test playlist/01 - First song [aaaaaaaaaaa].mp3",
+            "Test playlist/02 - Second song [bbbbbbbbbbb].mp3",
+            "Test playlist/03 - Third song [ccccccccccc].mp3",
         ]
 
 

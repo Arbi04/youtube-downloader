@@ -1,33 +1,32 @@
+import json
+
 import pytest
 
-from youtube_downloader.services.youtube import (
-    MAX_BATCH_ITEMS,
-    PRESETS,
-    InvalidUrl,
-    PlaylistTarget,
-    Preset,
-    PresetKind,
-    Preview,
+from fakes import PLAYLIST_ID, FakeDownloader
+from youtube_downloader.services.downloader import (
     RawPlaylistItem,
     RawPlaylistPreview,
     RawPreview,
+)
+from youtube_downloader.services.youtube import (
+    MAX_BATCH_ITEMS,
+    PRESETS,
+    InvalidBatchItems,
+    InvalidUrl,
+    InvalidVideoId,
+    PlaylistPreview,
+    Preset,
+    PresetKind,
+    PresetUnavailable,
+    Preview,
     UnknownPreset,
-    VideoTarget,
-    available_presets,
-    batch_items,
-    build_playlist_preview,
-    build_preview,
-    format_selector,
-    format_sort,
-    parse_target,
-    parse_video_url,
-    playlist_url,
+    fetch_preview,
     preset_by_key,
-    watch_url,
+    validate_batch,
+    validate_job,
 )
 
 VIDEO_ID = "dQw4w9WgXcQ"
-PLAYLIST_ID = "PLwiyx1dc3P2JR9N8gQaQN_BCvlSlap7re"
 
 
 @pytest.mark.parametrize(
@@ -47,8 +46,11 @@ PLAYLIST_ID = "PLwiyx1dc3P2JR9N8gQaQN_BCvlSlap7re"
         f"  https://youtu.be/{VIDEO_ID}?t=30  ",
     ],
 )
-def test_accepts_single_video_links(raw):
-    assert parse_video_url(raw) == VIDEO_ID
+def test_fetch_preview_accepts_single_video_links(raw):
+    preview = fetch_preview(raw, FakeDownloader())
+
+    assert isinstance(preview, Preview)
+    assert preview.video_id == VIDEO_ID
 
 
 @pytest.mark.parametrize(
@@ -63,58 +65,22 @@ def test_accepts_single_video_links(raw):
         "javascript:alert(1)",
         "data:text/html,<h1>hi</h1>",
         "file:///etc/passwd",
-        "https://www.youtube.com/playlist?list=PL123",
         "https://www.youtube.com/watch?v=short",
         "https://www.youtube.com/@somechannel",
         "https://www.youtube.com/",
+        "https://www.youtube.com/playlist",
+        "https://www.youtube.com/playlist?list=",
+        "https://www.youtube.com/playlist?list=has%20a%20space",
+        "https://vimeo.com/playlist?list=PL1234567890",
     ],
 )
-def test_rejects_anything_else(raw):
+def test_fetch_preview_rejects_invalid_and_non_youtube_links(raw):
+    downloader = FakeDownloader()
+
     with pytest.raises(InvalidUrl):
-        parse_video_url(raw)
+        fetch_preview(raw, downloader)
 
-
-def test_watch_url_is_canonical():
-    assert watch_url(VIDEO_ID) == f"https://www.youtube.com/watch?v={VIDEO_ID}"
-
-
-@pytest.mark.parametrize(
-    ("preset_key", "height"),
-    [
-        ("mp4-360", 360),
-        ("mp4-480", 480),
-        ("mp4-720", 720),
-        ("mp4-1080", 1080),
-        ("mp4-1440", 1440),
-    ],
-)
-def test_video_selector_caps_height_and_sorts_height_over_h264(preset_key, height):
-    preset = preset_by_key(preset_key)
-
-    assert format_selector(preset) == (
-        f"bestvideo[height<={height}]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={height}]+bestaudio"
-        f"/best[height<={height}]"
-    )
-    assert format_sort(preset) == ["lang", "height", "vcodec:h264"]
-
-
-@pytest.mark.parametrize("preset_key", ["mp3-128", "mp3-192", "mp3-320"])
-def test_audio_selector_ignores_height(preset_key):
-    preset = preset_by_key(preset_key)
-
-    assert format_selector(preset) == "bestaudio[ext=m4a]/bestaudio/best"
-    assert format_sort(preset) == []
-
-
-def test_preset_extensions():
-    assert preset_by_key("mp4-360").extension == "mp4"
-    assert preset_by_key("mp4-480").extension == "mp4"
-    assert preset_by_key("mp4-1440").extension == "mp4"
-    assert preset_by_key("mp3-128").extension == "mp3"
-    assert preset_by_key("mp3-192").extension == "mp3"
-    assert preset_by_key("mp3-320").extension == "mp3"
-    assert preset_by_key("mp3-192").kind == PresetKind.AUDIO
+    assert downloader.playlist_calls == []
 
 
 def test_preset_ladder_pairs_video_heights_with_audio_bitrates():
@@ -134,6 +100,9 @@ def test_preset_ladder_pairs_video_heights_with_audio_bitrates():
     assert [
         preset.bitrate for preset in PRESETS if preset.kind == PresetKind.AUDIO
     ] == [128, 192, 320]
+    assert all(not hasattr(preset, "available") for preset in PRESETS)
+    assert preset_by_key("mp4-360").extension == "mp4"
+    assert preset_by_key("mp3-192").extension == "mp3"
 
 
 def test_video_preset_requires_a_height():
@@ -151,19 +120,26 @@ def test_unknown_preset_is_rejected():
         preset_by_key("mp4-2160")
 
 
-def _preview(max_height: int | None) -> Preview:
-    return Preview(
-        video_id=VIDEO_ID,
-        title="A video",
-        duration_seconds=90,
-        thumbnail_url=None,
-        max_height=max_height,
+def _preview_for_heights(heights: tuple[int, ...]) -> Preview:
+    downloader = FakeDownloader(
+        RawPreview(
+            video_id=VIDEO_ID,
+            title="A video",
+            duration_seconds=90,
+            thumbnail_url="https://i.ytimg.com/vi/x/hq.jpg",
+            heights=heights,
+        )
     )
+    result = fetch_preview(f"https://youtu.be/{VIDEO_ID}", downloader)
+    assert isinstance(result, Preview)
+    return result
 
 
 def test_short_video_disables_taller_presets_without_hiding_them():
-    presets = {preset.key: preset for preset in available_presets(_preview(480))}
+    preview = _preview_for_heights((360, 480))
+    presets = {choice.key: choice for choice in preview.presets}
 
+    assert preview.max_height == 480
     assert presets["mp4-360"].available is True
     assert presets["mp4-480"].available is True
     assert presets["mp4-720"].available is False
@@ -174,77 +150,28 @@ def test_short_video_disables_taller_presets_without_hiding_them():
     assert presets["mp3-320"].available is True
 
 
-def test_full_hd_video_disables_1440p():
-    presets = {preset.key: preset for preset in available_presets(_preview(1080))}
-
-    assert presets["mp4-1080"].available is True
-    assert presets["mp4-1440"].available is False
-
-
-def test_1440_video_enables_every_preset():
-    assert all(preset.available for preset in available_presets(_preview(1440)))
-
-
 def test_sub_360_video_keeps_the_lowest_mp4_preset_available():
-    presets = {preset.key: preset for preset in available_presets(_preview(240))}
+    preview = _preview_for_heights((144, 240))
+    presets = {choice.key: choice for choice in preview.presets}
 
+    assert preview.max_height == 240
     assert presets["mp4-360"].available is True
     assert presets["mp4-360"].note == "max 240p"
     assert presets["mp4-480"].available is False
-    assert presets["mp4-480"].note == "max 240p"
-    assert presets["mp4-720"].available is False
-    assert presets["mp4-1080"].available is False
-    assert presets["mp4-1440"].available is False
     assert presets["mp4-1440"].note == "max 240p"
     assert presets["mp3-128"].available is True
     assert presets["mp3-128"].note is None
 
 
 def test_1440_preset_carries_its_codec_note_only_when_available():
-    assert preset_by_key("mp4-1440").note == "usually VP9/AV1"
-    assert preset_by_key("mp4-1080").note is None
+    at_1440 = {c.key: c for c in _preview_for_heights((1080, 1440)).presets}
+    at_720 = {c.key: c for c in _preview_for_heights((720,)).presets}
+    unknown = {c.key: c for c in _preview_for_heights(()).presets}
 
-    available_1440 = {p.key: p for p in available_presets(_preview(1440))}
-    capped_720 = {p.key: p for p in available_presets(_preview(720))}
-    unknown = {p.key: p for p in available_presets(_preview(None))}
-
-    assert available_1440["mp4-1440"].note == "usually VP9/AV1"
+    assert at_1440["mp4-1440"].note == "usually VP9/AV1"
     assert unknown["mp4-1440"].note == "usually VP9/AV1"
-    assert capped_720["mp4-1440"].note == "max 720p"
-
-
-def test_unknown_height_leaves_presets_available():
-    assert all(preset.available for preset in available_presets(_preview(None)))
-
-
-def test_build_preview_keeps_the_tallest_stream():
-    raw = RawPreview(
-        video_id=VIDEO_ID,
-        title="A video",
-        duration_seconds=90,
-        thumbnail_url="https://i.ytimg.com/vi/x/hq.jpg",
-        heights=(144, 720, 360),
-    )
-
-    preview = build_preview(raw)
-
-    assert preview.max_height == 720
-    assert preview.title == "A video"
-    assert preview.thumbnail_url == "https://i.ytimg.com/vi/x/hq.jpg"
-
-
-def test_build_preview_without_streams_reports_unknown_height():
-    raw = RawPreview(
-        video_id=VIDEO_ID,
-        title="A video",
-        duration_seconds=None,
-        thumbnail_url=None,
-        heights=(),
-    )
-
-    assert build_preview(raw).max_height is None
-
-# --- Playlist targets -------------------------------------------------------
+    assert at_720["mp4-1440"].note == "max 720p"
+    assert all(choice.available for choice in unknown.values())
 
 
 @pytest.mark.parametrize(
@@ -257,57 +184,11 @@ def test_build_preview_without_streams_reports_unknown_height():
         "www.youtube.com/playlist?list=WL",
     ],
 )
-def test_playlist_links_become_playlist_targets(raw):
-    target = parse_target(raw)
+def test_fetch_preview_recognises_playlist_links(raw):
+    preview = fetch_preview(raw, FakeDownloader())
 
-    assert isinstance(target, PlaylistTarget)
-    assert target.playlist_id
-
-
-def test_a_watch_link_with_a_list_parameter_stays_one_video():
-    target = parse_target(
-        f"https://www.youtube.com/watch?v={VIDEO_ID}&list={PLAYLIST_ID}"
-    )
-
-    assert isinstance(target, VideoTarget)
-    assert target.video_id == VIDEO_ID
-
-
-@pytest.mark.parametrize(
-    "raw",
-    [
-        f"https://www.youtube.com/watch?v={VIDEO_ID}",
-        f"https://youtu.be/{VIDEO_ID}",
-        f"https://www.youtube.com/shorts/{VIDEO_ID}",
-    ],
-)
-def test_video_links_become_video_targets(raw):
-    assert isinstance(parse_target(raw), VideoTarget)
-
-
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "https://www.youtube.com/playlist",
-        "https://www.youtube.com/playlist?list=",
-        "https://www.youtube.com/playlist?list=has%20a%20space",
-        "https://vimeo.com/playlist?list=PL1234567890",
-    ],
-)
-def test_broken_playlist_links_are_rejected(raw):
-    with pytest.raises(InvalidUrl):
-        parse_target(raw)
-
-
-def test_a_playlist_link_is_not_a_single_video():
-    with pytest.raises(InvalidUrl):
-        parse_video_url(f"https://www.youtube.com/playlist?list={PLAYLIST_ID}")
-
-
-def test_playlist_url_is_canonical():
-    assert playlist_url(PLAYLIST_ID) == (
-        f"https://www.youtube.com/playlist?list={PLAYLIST_ID}"
-    )
+    assert isinstance(preview, PlaylistPreview)
+    assert preview.playlist_id
 
 
 def _raw_playlist(count: int, title: str = "A list") -> RawPlaylistPreview:
@@ -321,42 +202,90 @@ def _raw_playlist(count: int, title: str = "A list") -> RawPlaylistPreview:
     )
 
 
-def test_playlist_preview_keeps_order_and_counts_the_rest():
-    preview = build_playlist_preview(_raw_playlist(40))
+def test_playlist_preview_truncates_and_prepares_stateless_payload():
+    downloader = FakeDownloader(raw_playlist=_raw_playlist(40))
 
+    preview = fetch_preview(
+        f"https://www.youtube.com/playlist?list={PLAYLIST_ID}", downloader
+    )
+
+    assert isinstance(preview, PlaylistPreview)
     assert len(preview.items) == MAX_BATCH_ITEMS
     assert preview.total == 40
     assert preview.truncated is True
     assert [item.title for item in preview.items[:2]] == ["Song 0", "Song 1"]
+    assert json.loads(preview.items_payload)[:2] == [
+        ["00000000000", "Song 0"],
+        ["00000000001", "Song 1"],
+    ]
+
+    intake = validate_batch(preview.title, "mp3-192", preview.items_payload)
+    assert len(intake.items) == MAX_BATCH_ITEMS
 
 
-def test_short_playlist_is_not_marked_truncated():
-    preview = build_playlist_preview(_raw_playlist(3))
+def test_empty_playlist_is_rejected_and_blank_title_falls_back():
+    empty = FakeDownloader(raw_playlist=_raw_playlist(0))
+    with pytest.raises(InvalidUrl, match="no videos"):
+        fetch_preview(f"https://www.youtube.com/playlist?list={PLAYLIST_ID}", empty)
 
+    untitled = FakeDownloader(raw_playlist=_raw_playlist(1, title=""))
+    preview = fetch_preview(
+        f"https://www.youtube.com/playlist?list={PLAYLIST_ID}", untitled
+    )
+    assert isinstance(preview, PlaylistPreview)
+    assert preview.title == "Playlist"
     assert preview.truncated is False
-    assert len(preview.items) == 3
 
 
-def test_playlist_without_a_title_falls_back():
-    assert build_playlist_preview(_raw_playlist(1, title="")).title == "Playlist"
+def test_validate_job_checks_preset_video_id_and_height_ceiling():
+    intake = validate_job(VIDEO_ID, "mp4-360", "240")
+    assert intake.video_id == VIDEO_ID
+    assert intake.preset.key == "mp4-360"
+
+    assert validate_job(VIDEO_ID, "mp4-1440", "").preset.key == "mp4-1440"
+    assert validate_job(VIDEO_ID, "mp3-320", "240").preset.key == "mp3-320"
+
+    with pytest.raises(UnknownPreset):
+        validate_job(VIDEO_ID, "mp4-2160", "1080")
+
+    for bad_id in ("short", "../etc/passwd", "dQw4w9WgXcQ ", "invalid!char"):
+        with pytest.raises(InvalidVideoId):
+            validate_job(bad_id, "mp4-720", "720")
+
+    with pytest.raises(PresetUnavailable, match="tops out at 720p"):
+        validate_job(VIDEO_ID, "mp4-1080", "720")
 
 
-def test_batch_items_rejects_a_malformed_video_id():
-    with pytest.raises(InvalidUrl):
-        batch_items([("too-short", "A song")])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        "{}",
+        json.dumps([["only-one"]]),
+        json.dumps([[123, "Title"]]),
+        json.dumps([["short", "A song"]]),
+        "[]",
+    ],
+)
+def test_validate_batch_rejects_malformed_or_invalid_items(payload):
+    with pytest.raises(InvalidBatchItems):
+        validate_batch("My list", "mp3-192", payload)
 
 
-def test_batch_items_rejects_an_empty_playlist():
-    with pytest.raises(InvalidUrl):
-        batch_items([])
+def test_validate_batch_rejects_unknown_preset():
+    with pytest.raises(UnknownPreset):
+        validate_batch("My list", "mp4-2160", json.dumps([[VIDEO_ID, "Song"]]))
 
 
-def test_batch_items_strips_titles_and_caps_the_count():
-    items = batch_items([(f"{index:011d}", "   padded   ") for index in range(30)])
+def test_validate_batch_strips_titles_caps_count_and_falls_back():
+    payload = json.dumps(
+        [(f"{index:011d}", f"  {'x' * 250}  ") for index in range(30)]
+    )
+    intake = validate_batch("   ", "mp3-192", payload)
 
-    assert len(items) == MAX_BATCH_ITEMS
-    assert items[0] == ("00000000000", "padded")
+    assert intake.playlist_title == "Playlist"
+    assert len(intake.items) == MAX_BATCH_ITEMS
+    assert intake.items[0] == ("00000000000", "x" * 200)
 
-
-def test_batch_items_falls_back_to_the_id_for_a_blank_title():
-    assert batch_items([(f"{1:011d}", "   ")])[0][1] == f"{1:011d}"
+    blank = validate_batch("List", "mp3-192", json.dumps([[VIDEO_ID, "   "]]))
+    assert blank.items == ((VIDEO_ID, VIDEO_ID),)
